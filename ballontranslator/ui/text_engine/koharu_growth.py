@@ -1,4 +1,4 @@
-"""Faithful Python port of Koharu 0.126.0's text fitting geometry.
+"""Python port of Koharu 0.128.0's text fitting geometry.
 
 The algorithms mirror koharu-renderer's text/room.rs, text/lines.rs and
 text/fit.rs: a closed bubble outline is flattened and sampled into spans,
@@ -98,9 +98,7 @@ class Segment:
     sink: float = 0.0
     hyphen: float = 0.0
     tab: Optional[tuple[float, float]] = None
-    # Vertical columns use BT's tight column box width to centre the glyph
-    # column inside Koharu's wider line-pitch band; horizontal text ignores it.
-    cross: float = 0.0
+    opening_space: float = 0.0
 
 
 @dataclass
@@ -150,31 +148,72 @@ def _logical_point(x: float, y: float, vertical: bool) -> tuple[float, float]:
     return (y, -x) if vertical else (x, y)
 
 
-def _cubic_flat_enough(p0, p1, p2, p3, tolerance: float) -> bool:
-    dx, dy = p3[0] - p0[0], p3[1] - p0[1]
-    length = math.hypot(dx, dy)
-    if length < 1e-12:
-        return max(math.hypot(p1[0] - p0[0], p1[1] - p0[1]),
-                   math.hypot(p2[0] - p0[0], p2[1] - p0[1])) <= tolerance
-    d1 = abs((p1[0] - p0[0]) * dy - (p1[1] - p0[1]) * dx) / length
-    d2 = abs((p2[0] - p0[0]) * dy - (p2[1] - p0[1]) * dx) / length
-    return max(d1, d2) <= tolerance
+def _parabola_integral(x: float) -> float:
+    return x / (0.33 + math.sqrt(math.sqrt(0.67 ** 4 + 0.25 * x * x)))
 
 
-def _flatten_cubic(p0, p1, p2, p3, tolerance: float, depth: int = 0):
-    """Yield the flattened points after p0 of a cubic Bezier."""
-    if depth >= 16 or _cubic_flat_enough(p0, p1, p2, p3, tolerance):
-        yield p3
-        return
+def _inverse_integral(x: float) -> float:
+    return x * (0.61 + math.sqrt(0.39 ** 2 + 0.25 * x * x))
 
-    def mid(a, b):
-        return ((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5)
 
-    p01, p12, p23 = mid(p0, p1), mid(p1, p2), mid(p2, p3)
-    p012, p123 = mid(p01, p12), mid(p12, p23)
-    p0123 = mid(p012, p123)
-    yield from _flatten_cubic(p0, p01, p012, p0123, tolerance, depth + 1)
-    yield from _flatten_cubic(p0123, p123, p23, p3, tolerance, depth + 1)
+def _flatten_cubic(p0: tuple, p1: tuple, p2: tuple, p3: tuple,
+                   tolerance: float) -> Iterable[tuple[float, float]]:
+    """Sample the same corners as kurbo 0.13.1's cubic flattening.
+
+    Every sampled vertex becomes a band probe. Even two approximations within
+    the same tolerance can therefore select different line counts in grow().
+    See assets/koharu/LICENSE.txt for the upstream attribution.
+
+    >>> list(_flatten_cubic((0, 0), (1, 0), (2, 0), (3, 0), .25))
+    [(3, 0)]
+    """
+    # Complex numbers keep the two coordinate components together. The
+    # quadratic interpolates the cubic at both ends and the midpoint.
+    start, c1, c2, end = (complex(*point) for point in (p0, p1, p2, p3))
+    error = abs(3 * (c2 - c1) + start - end)
+    count = max(1, math.ceil((error / (math.sqrt(432) * tolerance * .1)) ** (1 / 3)))
+    remaining = math.sqrt(tolerance * .9)
+
+    def point(t: float) -> complex:
+        u = 1 - t
+        return start * u**3 + 3 * u * t * (u * c1 + t * c2) + end * t**3
+
+    quads = []
+    total = 0.0
+    a = start
+    for index in range(count):
+        b = point((index + 1) / count)
+        control = 2 * point((index + .5) / count) - (a + b) / 2
+        first, second = control - a, b - control
+        delta = first - second
+        cross = ((b - a).conjugate() * delta).imag
+        if cross:
+            x0 = (first.conjugate() * delta).real / cross
+            x1 = (second.conjugate() * delta).real / cross
+            if x0 != x1:
+                scale = math.sqrt(abs(cross / (abs(delta) * (x1 - x0))))
+                low, high = _parabola_integral(x0), _parabola_integral(x1)
+                weight = abs(high - low) * scale
+                if x0 * x1 < 0 and scale:
+                    weight = remaining * abs(high - low) / _parabola_integral(remaining / scale)
+                total += weight
+                quads.append((a, control, b, low, high, weight))
+        a = b
+    steps = max(1, math.ceil(total / (2 * remaining)))
+    step = 1
+    accumulated = 0.0
+    for a, control, b, low, high, weight in quads:
+        u0, u1 = _inverse_integral(low), _inverse_integral(high)
+        if u0 == u1 or not weight:
+            continue
+        while step < steps and step * total / steps < accumulated + weight:
+            fraction = (step * total / steps - accumulated) / weight
+            t = (_inverse_integral(low + (high - low) * fraction) - u0) / (u1 - u0)
+            value = (1 - t)**2 * a + 2 * t * (1 - t) * control + t**2 * b
+            yield value.real, value.imag
+            step += 1
+        accumulated += weight
+    yield p3
 
 
 def flatten_qpainterpath(path: QPainterPath, tolerance: float = 0.25,
@@ -598,7 +637,7 @@ class InPath:
     def __init__(self, segments: Sequence[Segment], scale: float, outline: Outline,
                  anchor: Anchor, inset: float, *, vertical: bool, align: Align,
                  line_height: float) -> None:
-        self.segments = list(segments)
+        self.segments = segments
         self.scale = float(scale)
         self.outline = outline
         self.anchor = anchor
@@ -852,15 +891,45 @@ class InPath:
         )
 
 
-def place(segments: Sequence[Segment], outline: Outline, scale: float, *,
+def _boxed(segments: Sequence[Segment], frame: QRectF, scale: float, vertical: bool,
+           align: Align, line_height: float) -> Placed:
+    """Koharu fit::boxed in logical axes, with a centred stack and no inset.
+
+    >>> _boxed([Segment(size=10, advance=8)], QRectF(0, 0, 40, 24), 1., False, Align.START, 1.2).lines[0].top
+    6.0
+    """
+    room, across = (frame.height(), frame.width()) if vertical else (frame.width(), frame.height())
+    balance = 'even' if align is Align.CENTER else 'ragged'
+    broken = break_lines(segments, scale, balance, room=lambda _: room)
+    if broken is None:
+        return Placed(scale, [], frame, True)
+    pitches = [_pitch(segments[start:end], scale, line_height) for start, end in broken.lines]
+    total = sum(pitch for pitch, _, _ in pitches)
+    top = (-across if vertical else 0.) + (across - total) / 2.
+    lines = []
+    for span, (pitch, lead, trail) in zip(broken.lines, pitches):
+        last = segments[span[1] - 1]
+        lines.append(PlacedLine(span, 0., room, top, pitch, lead, trail,
+                                last.after in (Break.MANDATORY, Break.END), last.end))
+        top += pitch
+    return Placed(scale, lines, frame, broken.overflowed or total > across + .01)
+
+
+def place(segments: Sequence[Segment], outline: Outline | QRectF, scale: float, *,
           vertical: bool, align: Align, anchor: Anchor, inset: float,
           line_height: float) -> Placed:
-    """Place segments in a closed path at the given scale."""
+    """Place segments in a bubble or a free text box at one scale."""
+    if isinstance(outline, QRectF):
+        return _boxed(segments, outline, scale, vertical, align, line_height)
     return InPath(segments, scale, outline, anchor, inset, vertical=vertical,
                   align=align, line_height=line_height).place()
 
 
-def _overflows(segments, outline, scale, *, vertical, align, anchor, inset, line_height) -> bool:
+def _overflows(segments: Sequence[Segment], outline: Outline | QRectF, scale: float, *,
+               vertical: bool, align: Align, anchor: Anchor, inset: float, line_height: float) -> bool:
+    if isinstance(outline, QRectF):
+        # The box solver has no band-count shortcut. Let the caller place it once.
+        return False
     fewest, most = InPath(segments, scale, outline, anchor, inset, vertical=vertical,
                           align=align, line_height=line_height).counts()
     return fewest > most
@@ -877,7 +946,7 @@ def _hyphens(segments: Sequence[Segment], placed: Placed) -> int:
     return count
 
 
-def centre_placed(segments: Sequence[Segment], outline: Outline, placed: Placed, *,
+def centre_placed(segments: Sequence[Segment], outline: Outline | QRectF, placed: Placed, *,
                   vertical: bool, align: Align, anchor: Anchor, inset: float,
                   line_height: float) -> Placed:
     """placed, or the largest scale down to CENTRED at which columns sit centred."""
@@ -914,7 +983,7 @@ def _halve(overflows: Callable[[float], bool], at: Callable[[float], Placed],
     return best
 
 
-def grow(segments: Sequence[Segment], outline: Outline, set_placed: Placed, *,
+def grow(segments: Sequence[Segment], outline: Outline | QRectF, set_placed: Placed, *,
          vertical: bool, align: Align, anchor: Anchor, inset: float,
          line_height: float) -> Placed:
     """The largest scale above 1 at which segments still fit as set_placed."""
@@ -980,14 +1049,10 @@ def _largest_fit(floor: float, overflows: Callable[[float], bool],
     return _halve(overflows, at, scale, above, candidate)
 
 
-def fit_segments(segments: Sequence[Segment], outline: Outline, *,
+def fit_segments(segments: Sequence[Segment], outline: Outline | QRectF, *,
                  vertical: bool, align: Align, anchor: Anchor, inset: float,
-                 line_height: float):
-    """Fit segments into a Best-fit bubble path, as fit.rs does without hyphenation.
-
-    Returns (segments, placed): grow from the set size when it fits, otherwise
-    shrink in whole words down to half the set size, halve the inset at that
-    floor, then shrink further when the path's own room cannot hold it.
+                 line_height: float, fit_mode: str = 'best') -> tuple[Sequence[Segment], Placed]:
+    """Fit a path or free box. Best can grow, Shrink stops at half size, None holds.
 
     >>> shape = Outline.from_polygon([(0, 0), (100, 0), (100, 60), (0, 60)])
     >>> segs = [Segment(end=1, advance=11.0, trailing=1.0, size=10.0, after=Break.END)]
@@ -996,7 +1061,8 @@ def fit_segments(segments: Sequence[Segment], outline: Outline, *,
     >>> placed.overflowed, len(placed.lines)
     (False, 1)
     """
-    segments = list(segments)
+    if fit_mode not in ('best', 'shrink', 'none'):
+        raise ValueError(f'unknown Koharu fit mode {fit_mode!r}')
     style = dict(vertical=vertical, align=align, anchor=anchor, line_height=line_height)
 
     def overflows(scale: float, inset_value: float) -> bool:
@@ -1008,19 +1074,23 @@ def fit_segments(segments: Sequence[Segment], outline: Outline, *,
     set_placed = at(1.0, inset)
     if not set_placed.overflowed:
         set_placed = centre_placed(segments, outline, set_placed, inset=inset, **style)
+        if fit_mode != 'best':
+            return segments, set_placed
         return segments, grow(segments, outline, set_placed, inset=inset, **style)
 
-    floor = 0.5
+    floor = 0.5 if fit_mode in ('best', 'shrink') else 1.0
     placed = _largest_fit(
         floor,
         lambda scale: overflows(scale, inset),
         lambda scale: set_placed if scale == 1.0 else at(scale, inset),
     )
     current_inset = inset
-    if placed.overflowed:
+    if placed.overflowed and isinstance(outline, Outline):
         current_inset = inset / 2.0
         placed = at(floor, current_inset)
     if not placed.overflowed:
+        return segments, placed
+    if fit_mode != 'best':
         return segments, placed
 
     # A Best-fit text has no floor of its own: shrink on as it last broke
@@ -1033,6 +1103,26 @@ def fit_segments(segments: Sequence[Segment], outline: Outline, *,
 
     shrunk = _largest_fit(1.0 / CEILING, sure, shrink_at)
     return segments, shrunk
+
+
+def line_box(line: PlacedLine, segments: Sequence[Segment], scale: float,
+             vertical: bool, align: Align) -> QRectF:
+    """Visible line extent in physical coordinates, as in arrange::position.
+
+    >>> row = PlacedLine((0, 1), 0, 40, 0, 12, 0, 0, True)
+    >>> line_box(row, [Segment(advance=20)], 1., False, Align.CENTER).x()
+    10.0
+    """
+    first, last = line.segments
+    used = _length(segments, first, last, scale)
+    lead = segments[first].opening_space * scale if first < last else 0.
+    free = line.room - used + lead
+    start = line.start - lead
+    if align is Align.CENTER:
+        start += free * .5
+    elif align is Align.END:
+        start += max(free, 0.)
+    return _physical(vertical, start, line.top, start + used, line.top + line.pitch)
 
 
 def flow_slots(placed: Placed, segments: Sequence[Segment], vertical: bool,
@@ -1050,32 +1140,12 @@ def flow_slots(placed: Placed, segments: Sequence[Segment], vertical: bool,
     """
     slots = []
     for line in placed.lines:
-        used = _length(segments, line.segments[0], line.segments[1], placed.scale)
         if not vertical:
-            slots.append(QRectF(line.start, line.top, max(line.room, 0.0), line.pitch))
+            first, last = line.segments
+            lead = segments[first].opening_space * placed.scale if first < last else 0.
+            slots.append(QRectF(line.start - lead, line.top, max(line.room + lead, 0.0), line.pitch))
             continue
-        over = max(line.room - used, 0.0)
-        if align is Align.CENTER:
-            offset = over * 0.5
-        elif align is Align.END:
-            offset = over
-        else:
-            offset = 0.0
-        top = line.start + offset
-        height = max(line.room - offset, used + 0.5, 1.0)
-        band_left = -(line.top + line.pitch)
-        first, last = line.segments
-        box = max((float(getattr(segment, 'cross', 0.0))
-                   for segment in segments[first:last]), default=0.0) * placed.scale
-        if box > 0.0:
-            # BT draws a vertical column from slot.left with the tight
-            # column box (tbr.width); Koharu centres that em box in its
-            # line-pitch band. Without this offset every column sat on the
-            # band's left edge, shifting the whole group left.
-            left = band_left + (line.pitch - box) * 0.5
-            width = max(box + 0.5, 1.0)
-        else:
-            left = band_left
-            width = line.pitch
-        slots.append(QRectF(left, top, width, height))
+        box = line_box(line, segments, placed.scale, True, align)
+        box.setHeight(max(line.start + line.room - box.top(), box.height() + .5, 1.))
+        slots.append(box)
     return slots

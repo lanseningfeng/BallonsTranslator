@@ -1134,12 +1134,9 @@ class ConfigPanel(OutsideClickFramelessMixin, FramelessWindow):
         self.koharu_font_sizing_checker, koharu_font_sizing_row = typesettingConfigPanel.addCheckBox(
             self.tr('Use Koharu layout logic'),
             discription=self.tr(
-                'Fit automatic font size and wrapping with Koharu\'s bubble geometry: contour '
-                'measurement, growth and shrinking, adaptive margins from 1.0 em down to the '
-                'configured Auto layout bubble margin (retaining Koharu\'s 0.875 and 0.75 em '
-                'stops above it), lifting short text, and one size for comparable text in a '
-                'shared bubble. Ruby, emphasis marks, tate-chu-yoko and right-to-left text keep '
-                'BallonsTranslator\'s native flow.'
+                'Use Koharu wrapping at the current font size. Auto layout with automatic font sizing '
+                'balances dialogue across the page, adjusts bubble margins, and makes room for free '
+                'text and sound effects. Ruby, emphasis marks and right-to-left text use the editor layout.'
             ),
         )
         self.koharu_font_sizing_checker.setChecked(pcfg.koharu_font_sizing_flag)
@@ -1714,7 +1711,9 @@ class ConfigPanel(OutsideClickFramelessMixin, FramelessWindow):
             self.bubble_margin_changed.emit()
 
     def on_koharu_font_sizing_changed(self, enabled: bool) -> None:
-        pcfg.koharu_font_sizing_flag = enabled
+        if pcfg.koharu_font_sizing_flag != enabled:
+            pcfg.koharu_font_sizing_flag = enabled
+            self.bubble_margin_changed.emit()
 
     def on_quick_insert_characters_changed(self, text: str) -> None:
         pcfg.quick_insert_characters = text

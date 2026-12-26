@@ -903,8 +903,8 @@ Delete：删除选中的锚点。Escape：取消当前拖动。</translation>
     </message>
     <message>
         <location filename="../../ballontranslator/ui/configpanel.py" line="1138"/>
-        <source>Fit automatic font size and wrapping with Koharu's bubble geometry: contour measurement, growth and shrinking, adaptive margins from 1.0 em down to the configured Auto layout bubble margin (retaining Koharu's 0.875 and 0.75 em stops above it), lifting short text, and one size for comparable text in a shared bubble. Ruby, emphasis marks, tate-chu-yoko and right-to-left text keep BallonsTranslator's native flow.</source>
-        <translation>按照 Koharu 的气泡几何逻辑自动调整字号与换行：测量轮廓、放大或缩小文字、从 1.0 em 自适应收缩到“自动排版气泡边距”设置值（高于该值时保留 Koharu 原有的 0.875、0.75 em 档位）、放大过短的对白，并让同一气泡内原文字号相近的文字统一字号。注音、着重号、纵中横和从右到左文字仍使用 BallonsTranslator 原生排版。</translation>
+        <source>Use Koharu wrapping at the current font size. Auto layout with automatic font sizing balances dialogue across the page, adjusts bubble margins, and makes room for free text and sound effects. Ruby, emphasis marks and right-to-left text use the editor layout.</source>
+        <translation>按当前字号使用 Koharu 换行。启用自动字号后，执行自动排版会协调全页对白字号、调整气泡边距，并为气泡外文字和拟声词留出空间。注音、着重号和从右到左的文字使用编辑器排版。</translation>
     </message>
     <message>
         <location filename="../../ballontranslator/ui/configpanel.py" line="1142"/>

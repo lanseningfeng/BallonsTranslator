@@ -5,7 +5,6 @@ import sys
 import tempfile
 import textwrap
 import unittest
-from types import SimpleNamespace
 from typing import Optional
 from unittest.mock import patch
 
@@ -22,7 +21,8 @@ from qtpy.QtGui import (
 from qtpy.QtWidgets import QApplication, QGraphicsScene
 
 from ballontranslator.utils.bubble_shape import (
-    BubbleShape, _cover_text_region, _text_mask_path, bubble_path, load_bubble_shape, partition_bubble, trace_bubble,
+    BubbleShape, _cover_text_region, _text_mask_path, bubble_path,
+    expand_shared_bubble_shapes, load_bubble_shape, partition_bubble, trace_bubble,
 )
 from ballontranslator.utils import shared
 from ballontranslator.utils.config import ProgramConfig, json_dump_program_config, pcfg
@@ -37,8 +37,16 @@ from ballontranslator.ui.text_engine.editing.commands import AutoLayoutCommand
 from ballontranslator.ui.text_engine.editing.manager import SceneTextManager
 from ballontranslator.ui.text_engine.editing.widgets import TransTextEdit
 from ballontranslator.ui.text_engine.item import TextBlkItem
+from ballontranslator.ui.text_engine import koharu_layout
+from ballontranslator.ui.text_engine.koharu_words import chinese_word_ranges
 from ballontranslator.ui.text_engine.rendering.glyph import glyph_geometry
-from ballontranslator.ui.text_engine.annotations import apply_ruby, apply_text_combine_upright, ruby_containers
+from ballontranslator.ui.text_engine.annotations import (
+    apply_letter_spacing,
+    apply_ruby,
+    apply_text_combine_upright,
+    letter_spacing_value,
+    ruby_containers,
+)
 
 
 class BubbleLayoutTests(unittest.TestCase):
@@ -1485,176 +1493,26 @@ class BubbleLayoutTests(unittest.TestCase):
             self.assertTrue(ink.any())
             self.assertFalse(np.any(ink & (allowed == 0)))
 
-    def test_koharu_font_sizing_skips_page_median_but_runs_shared_bubbles(self) -> None:
-        class Fit:
-            def __init__(self, fitted: float, group: str | None = None,
-                         margins: dict[float, float] | None = None,
-                         well: bool = True) -> None:
-                self.fitted = fitted
-                self.margin_ratio = 1.0
-                self.persist_margin = False
-                self.profile = SimpleNamespace(
-                    shape=SimpleNamespace(nodes=(0, 1, 2, 3)),
-                ) if well else None
-                self._margins = margins or {}
-                self.item = SimpleNamespace(blk=SimpleNamespace(
-                    label='text', bubble_layout=True, bubble_group=group,
-                    _source_font_size=24.,
-                ))
-
-            def set_margin(self, margin: float) -> None:
-                self.margin_ratio = margin
-                self.fitted = self._margins.get(margin, self.fitted)
-
-            def limit(self, cap: float, *, grow_to: Optional[float] = None) -> None:
-                self.fitted = min(self.fitted, cap)
-
-        group = 'a' * 32
-        with patch.object(pcfg, 'koharu_font_sizing_flag', False):
-            fits = [Fit(30., group), Fit(80., group), Fit(132.), Fit(45.), Fit(35.)]
-            limit_dialogue_sizes(fits)
-            self.assertEqual([fit.fitted for fit in fits], [30., 30., 45., 45., 35.])
-        with patch.object(pcfg, 'koharu_font_sizing_flag', True):
-            fits = [
-                Fit(100., margins={1.0: 100., 0.875: 110., 0.75: 120.}),
-                Fit(49., margins={1.0: 49., 0.875: 55., 0.75: 60.}),
-                Fit(40., margins={1.0: 40., 0.875: 47., 0.75: 52.}),
-                Fit(37., margins={1.0: 37., 0.875: 40., 0.75: 44.}),
-                Fit(32., margins={1.0: 32., 0.875: 35., 0.75: 38.}),
-                Fit(30., margins={1.0: 30., 0.875: 33., 0.75: 36.}),
-            ]
-            limit_dialogue_sizes(fits)
-            self.assertEqual([fit.fitted for fit in fits], [100., 49., 47., 44., 38., 36.])
-            self.assertEqual([fit.margin_ratio for fit in fits],
-                             [1.0, 1.0, 0.875, 0.75, 0.75, 0.75])
-            self.assertTrue(all(fit.persist_margin for fit in fits))
-        with patch.object(pcfg, 'koharu_font_sizing_flag', True):
-            fits = [
-                Fit(120., group, {1.0: 120., 0.875: 130., 0.75: 140.}),
-                Fit(60., group, {1.0: 60., 0.875: 70., 0.75: 80.}),
-            ]
-            limit_dialogue_sizes(fits)
-            self.assertEqual([fit.fitted for fit in fits], [80., 80.])
-            self.assertEqual([fit.margin_ratio for fit in fits], [0.75, 0.75])
-
-    def test_koharu_complex_outline_keeps_full_growth(self) -> None:
-        class Fit:
-            def __init__(self, fitted: float, nodes: int) -> None:
-                self.fitted = fitted
-                self.margin_ratio = 1.0
-                self.persist_margin = False
-                self.profile = SimpleNamespace(
-                    shape=SimpleNamespace(nodes=tuple(range(nodes))),
+    @staticmethod
+    def _tracking_signature(item: TextBlkItem) -> tuple:
+        if item.fontformat.vertical:
+            spaces = tuple(
+                (
+                    int(trailing),
+                    int(leading),
+                    tuple(float(value) for value in offsets),
+                    int(position),
                 )
-                self.item = SimpleNamespace(blk=SimpleNamespace(
-                    label='text', bubble_layout=True, bubble_group=None,
-                    _source_font_size=24.,
-                ))
-
-            def set_margin(self, margin: float) -> None:
-                self.margin_ratio = margin
-
-            def limit(self, cap: float) -> None:
-                self.fitted = min(self.fitted, cap)
-
-        fits = [Fit(100., 5), Fit(60., 4), Fit(40., 4)]
-        with patch.object(pcfg, 'koharu_font_sizing_flag', True):
-            limit_dialogue_sizes(fits)
-        self.assertEqual(fits[0].fitted, 100.)
-        self.assertEqual(fits[0].margin_ratio, 1.0)
-        self.assertEqual(fits[1].fitted, 60.)
-
-    def test_koharu_baseline_uses_unbiased_upper_median(self) -> None:
-        class Fit:
-            def __init__(self, fitted: float, margins: dict[float, float]) -> None:
-                self.fitted = fitted
-                self.margin_ratio = 1.0
-                self.persist_margin = False
-                self.profile = SimpleNamespace(shape=SimpleNamespace(nodes=(0, 1, 2, 3)))
-                self.item = SimpleNamespace(blk=SimpleNamespace(
-                    label='text', bubble_layout=True, bubble_group=None,
-                    _source_font_size=24.,
-                ))
-                self._margins = margins
-
-            def set_margin(self, margin: float) -> None:
-                self.margin_ratio = margin
-                self.fitted = self._margins.get(margin, self.fitted)
-
-        fits = [
-            Fit(100., {1.0: 100., 0.875: 110., 0.75: 120.}),
-            Fit(60., {1.0: 60., 0.875: 70., 0.75: 80.}),
-        ]
-        with patch.object(pcfg, 'koharu_font_sizing_flag', True):
-            limit_dialogue_sizes(fits)
-        # Upper median is 100, so the threshold is 115 and only the 0.75 em
-        # margin reaches it; a 0.92 bias would stop the first fit at 0.875.
-        self.assertEqual([fit.fitted for fit in fits], [120., 80.])
-        self.assertEqual([fit.margin_ratio for fit in fits], [0.75, 0.75])
-
-    def test_koharu_page_baseline_uses_source_median_and_set_base(self) -> None:
-        calls = []
-
-        class Fit:
-            def __init__(self, source: float, drawn: float) -> None:
-                self.fitted = drawn
-                self.original = 24.
-                self.margin_ratio = 1.0
-                self.persist_margin = False
-                self.profile = SimpleNamespace(shape=SimpleNamespace(nodes=(0, 1, 2, 3)))
-                self.item = SimpleNamespace(blk=SimpleNamespace(
-                    label='text', bubble_layout=True, bubble_group=None,
-                    _source_font_size=source,
-                ))
-
-            def measure_drawn_at(self, base: float) -> float:
-                calls.append(('measure', base))
-                return self.fitted
-
-            def set_base_size(self, base: float) -> None:
-                calls.append(('base', base))
-
-            def set_margin(self, margin: float) -> None:
-                self.margin_ratio = margin
-
-        fits = [Fit(40., 46.), Fit(20., 30.)]
-        with patch.object(pcfg, 'koharu_font_sizing_flag', True):
-            limit_dialogue_sizes(fits)
-        # Upper median source is 40: size::page reads every Best fit set at
-        # that em, gives 46, then placement uses 46 as the set size.
-        self.assertEqual(calls[:2], [('measure', 40.), ('measure', 40.)])
-        self.assertEqual(calls[2:], [('base', 46.), ('base', 46.)])
-        self.assertEqual([fit.margin_ratio for fit in fits], [0.75, 0.75])
-
-    def test_koharu_roomier_stops_at_threshold_or_narrowest_margin(self) -> None:
-        class Fit:
-            def __init__(self, fitted: float, margins: dict[float, float]) -> None:
-                self.fitted = fitted
-                self.margin_ratio = 1.0
-                self.persist_margin = False
-                self.profile = SimpleNamespace(shape=SimpleNamespace(nodes=(0, 1, 2, 3)))
-                self.item = SimpleNamespace(blk=SimpleNamespace(
-                    label='text', bubble_layout=True, bubble_group=None,
-                    _source_font_size=24.,
-                ))
-                self._margins = margins
-
-            def set_margin(self, margin: float) -> None:
-                self.margin_ratio = margin
-                self.fitted = self._margins.get(margin, self.fitted)
-
-        # Baseline upper median is 60, so the roomy threshold is 69. The first
-        # bubble already reaches it at 1.0 em; the second stops at 0.75 em
-        # when it first reaches it; the third never does and stays narrowest.
-        fits = [
-            Fit(100., {1.0: 100., 0.875: 112., 0.75: 120.}),
-            Fit(60., {1.0: 60., 0.875: 68., 0.75: 80.}),
-            Fit(30., {1.0: 30., 0.875: 33., 0.75: 38.}),
-        ]
-        with patch.object(pcfg, 'koharu_font_sizing_flag', True):
-            limit_dialogue_sizes(fits)
-        self.assertEqual([fit.fitted for fit in fits], [100., 80., 38.])
-        self.assertEqual([fit.margin_ratio for fit in fits], [1.0, 0.75, 0.75])
+                for trailing, leading, offsets, position
+                in item.layout.line_spaces_lst[0]
+            )
+            return spaces
+        line = item.document().firstBlock().layout().lineAt(0)
+        return (
+            float(line.naturalTextWidth()),
+            float(line.x()),
+            float(line.y()),
+        )
 
     def test_koharu_margin_schedule_uses_configured_final_stop(self) -> None:
         from ballontranslator.ui.text_engine.koharu_layout import koharu_margins
@@ -1674,156 +1532,20 @@ class BubbleLayoutTests(unittest.TestCase):
                 self.assertEqual(koharu_margins(), expected)
 
     @patch.object(pcfg, 'koharu_font_sizing_flag', True)
-    @patch.object(pcfg, 'bubble_margin_ratio', .8)
-    def test_koharu_roomier_uses_configured_floor(self) -> None:
-        class Fit:
-            def __init__(self, fitted: float, margins: dict[float, float]) -> None:
-                self.fitted = fitted
-                self.margin_ratio = 1.0
-                self.persist_margin = False
-                self.profile = SimpleNamespace(shape=SimpleNamespace(nodes=(0, 1, 2, 3)))
-                self.item = SimpleNamespace(blk=SimpleNamespace(
-                    label='text', bubble_layout=True, bubble_group=None,
-                    _source_font_size=24.,
-                ))
-                self._margins = margins
-                self.calls: list[float] = []
-
-            def set_margin(self, margin: float) -> None:
-                self.calls.append(margin)
-                self.margin_ratio = margin
-                self.fitted = self._margins.get(margin, self.fitted)
-
-        fits = [
-            Fit(100., {1.0: 100., .875: 112., .8: 120., .75: 130.}),
-            Fit(60., {1.0: 60., .875: 68., .8: 80., .75: 90.}),
-            Fit(30., {1.0: 30., .875: 33., .8: 38., .75: 42.}),
-        ]
-        limit_dialogue_sizes(fits)
-        self.assertEqual([fit.fitted for fit in fits], [100., 80., 38.])
-        self.assertEqual([fit.margin_ratio for fit in fits], [1.0, .8, .8])
-        self.assertNotIn(.75, fits[1].calls)
-        self.assertNotIn(.75, fits[2].calls)
-
-    def test_koharu_shared_bubble_groups_by_measured_source_size(self) -> None:
-        class Fit:
-            def __init__(self, fitted: float, source: float, group: str) -> None:
-                self.fitted = fitted
-                self.margin_ratio = 1.0
-                self.persist_margin = False
-                self.profile = SimpleNamespace(shape=SimpleNamespace(nodes=(0, 1, 2, 3)))
-                self.item = SimpleNamespace(blk=SimpleNamespace(
-                    label='text', bubble_layout=True, bubble_group=group,
-                    _source_font_size=source,
-                ))
-
-            def set_margin(self, margin: float) -> None:
-                self.margin_ratio = margin
-
-            def limit(self, cap: float) -> None:
-                self.fitted = min(self.fitted, cap)
-
-        group = 'b' * 32
-        with patch.object(pcfg, 'koharu_font_sizing_flag', True):
-            apart = [Fit(80., 24., group), Fit(40., 19., group)]
-            limit_dialogue_sizes(apart)
-            # 19 is under 0.85 of 24: a remark lettered smaller keeps its size.
-            self.assertEqual([fit.fitted for fit in apart], [80., 40.])
-            alike = [Fit(80., 24., group), Fit(40., 22., group)]
-            limit_dialogue_sizes(alike)
-            # Sources within 15% share one size fitted to their balloon.
-            self.assertEqual([fit.fitted for fit in alike], [40., 40.])
-
-    def test_koharu_shared_bubble_preserves_overflowing_member_size(self) -> None:
-        class Fit:
-            def __init__(self, fitted: float, overflowed: bool, source: float = 24.) -> None:
-                self.fitted = fitted
-                self.plan = SimpleNamespace(overflowed=overflowed)
-                self.item = SimpleNamespace(blk=SimpleNamespace(
-                    bubble_group='a' * 32, _source_font_size=source,
-                ))
-                self.limits = []
-
-            def limit(self, cap: float) -> None:
-                self.limits.append(cap)
-                self.fitted = min(self.fitted, cap)
-
-        overflowing = Fit(30., True)
-        fitting = Fit(25., False)
-        smaller_draw = Fit(20., False)
-        unrelated = Fit(16., False, source=18.)
-        from ballontranslator.ui.text_engine.koharu_layout import _together
-
-        _together([overflowing, fitting, smaller_draw, unrelated])
-        # An already overflowing Koharu member is PathFit::None, not Best:
-        # together() lowers the Best members but leaves the overflow at its
-        # set size.
-        self.assertEqual(overflowing.fitted, 30.)
-        self.assertEqual(overflowing.limits, [])
-        self.assertEqual(fitting.fitted, 20.)
-        self.assertEqual(smaller_draw.fitted, 20.)
-        self.assertEqual(unrelated.fitted, 16.)
-
-    @patch.object(pcfg, 'koharu_font_sizing_flag', True)
-    def test_koharu_page_baseline_counts_annotated_fallback_dialogue(self) -> None:
-        def item(text: str, frame: tuple[int, int, int, int], *, annotate: bool = False):
-            result = self.item(text, vertical=True, shape=False)
-            result.set_bubble_shape(BubbleShape.rectangle(frame), True, QRectF(*frame))
-            if annotate:
-                cursor = QTextCursor(result.document())
-                cursor.setPosition(2)
-                cursor.setPosition(4, QTextCursor.MoveMode.KeepAnchor)
-                apply_text_combine_upright(cursor, True)
-            return result
-
-        items = [
-            item('你好', (0, 0, 180, 180)),
-            item('今天天气不错', (0, 0, 160, 200)),
-            # Tate-chu-yoko stays on BT's native renderer, but size::page still
-            # counts this dialogue when measuring the page's Best-fit median.
-            item('测试12文字', (0, 0, 180, 180), annotate=True),
-        ]
-        fits = [TextFit(entry, auto_size=True, use_bubble_frame=True,
-                        margin_ratio=1.0, persist_margin=True) for entry in items]
-        self.assertGreater(fits[0].fitted, 0.)
-        self.assertGreater(fits[1].fitted, 0.)
-        self.assertEqual(fits[2].fitted, 0.)
-        self.assertIsNone(fits[2].plan)
-        measured = [fit.measure_drawn_at(24.) for fit in fits]
-        self.assertTrue(all(value > 0. for value in measured))
-        expected = sorted(measured)[1]
-
-        limit_dialogue_sizes(fits)
-        self.assertAlmostEqual(fits[0].base_px, expected, delta=.001)
-        self.assertAlmostEqual(fits[1].base_px, expected, delta=.001)
-        # Participating in the page census does not route the annotated block
-        # through Koharu's geometry renderer or alter its text.
-        self.assertEqual(fits[2].fitted, 0.)
-        self.assertIsNone(fits[2].plan)
-        self.assertEqual(items[2].toPlainText(), '测试12文字')
-
-    @patch.object(pcfg, 'koharu_font_sizing_flag', True)
     def test_koharu_overflow_keeps_set_size_reflows_and_reloads(self) -> None:
-        frames = ((0, 0, 200, 180), (0, 0, 140, 200), (0, 0, 90, 130))
+        frames = ((0, 0, 200, 180), (350, 0, 140, 200), (900, 0, 90, 130))
         texts = ('你好', '今天天气不错', '这是一段很长很长的自动排版测试文字需要溢出气泡')
         items = []
         for frame, text in zip(frames, texts):
             item = self.item(text, vertical=True, shape=False)
             item.set_bubble_shape(BubbleShape.rectangle(frame), True, QRectF(*frame))
+            item.blk._source_font_size = 24.
             items.append(item)
-        fits = [TextFit(item, auto_size=True, use_bubble_frame=True,
-                        margin_ratio=1.0, persist_margin=True) for item in items]
-        fitted_before = [fit.fitted for fit in fits]
-        self.assertLess(fitted_before[2], .5 * fitted_before[0])
-
+        fits = [TextFit(item, auto_size=True) for item in items]
         limit_dialogue_sizes(fits)
         self.assertEqual([fit.plan.overflowed for fit in fits], [False, False, True])
         self.assertTrue(fits[2].plan.overflowed)
         self.assertAlmostEqual(fits[2].margin_ratio, .75)
-        # The long text is neither shrunk to the Best-fit size handled at
-        # margin 1.0 nor capped at the page's smaller roomier stops.
-        self.assertGreater(fits[2].fitted, 2. * fitted_before[2])
-        self.assertAlmostEqual(fits[2].fitted, fits[2].base_px, delta=.05)
         results = [fit.apply() for fit in fits]
         self.assertEqual([result.overflow for result in results], [False, False, True])
         self.assertTrue(items[2].layout.flow_overflow)
@@ -1840,14 +1562,331 @@ class BubbleLayoutTests(unittest.TestCase):
         self.assertEqual(loaded.toPlainText(), texts[2])
 
         # Re-running the page policy settles on the same overflowing plan.
-        again = [TextFit(item, auto_size=True, use_bubble_frame=True,
-                         margin_ratio=1.0, persist_margin=True) for item in items]
+        again = [TextFit(item, auto_size=True) for item in items]
         limit_dialogue_sizes(again)
         rerun = [fit.apply() for fit in again]
         self.assertEqual([result.overflow for result in rerun], [False, False, True])
         self.assertEqual([fit.plan.overflowed for fit in again], [False, False, True])
         self.assertEqual(again[2].plan.breaks, fits[2].plan.breaks)
         self.assertAlmostEqual(again[2].fitted, fits[2].fitted, delta=.05)
+
+    def test_koharu_tracking_matches_identity_and_preserves_rich_text(self) -> None:
+        for vertical in (False, True):
+            with self.subTest(vertical=vertical):
+                with patch.object(pcfg, 'koharu_font_sizing_flag', True):
+                    plain = self.item('Koharu tracking', vertical=vertical)
+                    tracked = self.item('Koharu tracking', vertical=vertical)
+                    for item, spacing in ((plain, 1.0), (tracked, 1.15)):
+                        item.fontformat.letter_spacing = spacing
+                        item.layout.letter_spacing = spacing
+                        if spacing != 1.0:
+                            cursor = QTextCursor(item.document())
+                            cursor.select(QTextCursor.SelectionType.Document)
+                            apply_letter_spacing(
+                                cursor, spacing, vertical=vertical
+                            )
+                        rich_text = tracked.toHtml()
+                        item.layout.reLayoutEverything()
+
+                    self.assertEqual(
+                        self._tracking_signature(plain),
+                        self._tracking_signature(tracked),
+                    )
+                    self.assertEqual(tracked.toHtml(), rich_text)
+                    self.assertEqual(
+                        tracked.fontformat.letter_spacing, 1.15
+                    )
+                    fragment = tracked.document().firstBlock().begin().fragment()
+                    self.assertEqual(
+                        letter_spacing_value(
+                            fragment.charFormat(),
+                            1.0,
+                        ),
+                        1.15,
+                    )
+
+    def test_disabled_koharu_mode_keeps_legacy_tracking(self) -> None:
+        for vertical in (False, True):
+            with self.subTest(vertical=vertical):
+                with patch.object(pcfg, 'koharu_font_sizing_flag', False):
+                    plain = self.item('Track', vertical=vertical)
+                    tracked = self.item('Track', vertical=vertical)
+                    for item, spacing in ((plain, 1.0), (tracked, 1.15)):
+                        item.fontformat.letter_spacing = spacing
+                        item.layout.letter_spacing = spacing
+                        cursor = QTextCursor(item.document())
+                        cursor.select(QTextCursor.SelectionType.Document)
+                        apply_letter_spacing(
+                            cursor, spacing, vertical=vertical
+                        )
+                        item.layout.reLayoutEverything()
+
+                    if vertical:
+                        plain_offsets = plain.layout.line_spaces_lst[0][0][2]
+                        tracked_offsets = tracked.layout.line_spaces_lst[0][0][2]
+                        self.assertGreater(
+                            tracked_offsets[-1] - tracked_offsets[0],
+                            plain_offsets[-1] - plain_offsets[0] + 1.0,
+                        )
+                    else:
+                        plain_line = plain.document().firstBlock().layout().lineAt(0)
+                        tracked_line = tracked.document().firstBlock().layout().lineAt(0)
+                        self.assertGreater(
+                            tracked_line.naturalTextWidth(),
+                            plain_line.naturalTextWidth() + 5.0,
+                        )
+
+    def test_koharu_chinese_breaks_use_precise_words_and_utf16_offsets(self) -> None:
+        self.assertEqual(chinese_word_ranges('已经去了吗'), ((0, 2),))
+        self.assertEqual(chinese_word_ranges('这家伙也好像'), ((1, 3), (4, 6)))
+        self.assertEqual(chinese_word_ranges('对了、好了、去了'), ())
+        self.assertEqual(chinese_word_ranges('😀手交'), ((2, 4),))
+
+    def test_koharu_invalid_initial_room_preserves_active_contour(self) -> None:
+        shape = BubbleShape.rectangle((20, 10, 80, 100))
+        with patch('ballontranslator.utils.textblock.LOGGER.warning') as warning:
+            block = TextBlock(translation='保留', bubble_shape=shape, bubble_layout=True,
+                              koharu_initial_shape=shape)
+        warning.assert_called()
+        self.assertEqual(block.translation, '保留')
+        self.assertEqual(block.bubble_shape, shape)
+        self.assertIsNone(block.koharu_initial_shape)
+        block.koharu_initial_shape = shape
+        with self.assertRaises(ValueError):
+            block.to_dict()
+
+    @patch.object(pcfg, 'koharu_font_sizing_flag', True)
+    def test_koharu_vertical_cells_after_emoji_preserve_hit_positions(self) -> None:
+        text = '😀甲12乙!?丙…'
+        item = self.item(text, vertical=True, shape=False)
+        rect = QRectF(0, 0, 210, 326)
+        item.set_bubble_shape(BubbleShape.rectangle(rect.getRect()), True, rect)
+        result = fit_text_in_shape(item, auto_size=True, use_bubble_frame=True)
+        self.assertFalse(result.overflow)
+        block = item.document().firstBlock()
+        layout = item.layout
+        self.assertEqual(layout.flow_actual_ends, layout.koharu_plan.breaks)
+        self.assertEqual(layout.flow_actual_ends[-1], 10)
+        hits = []
+        for index in range(block.layout().lineCount()):
+            rect = layout.tate_chu_yoko_cell_rect(block, index)
+            if rect is not None:
+                hits.append(layout.hitTest(rect.center(), Qt.HitTestAccuracy.FuzzyHit))
+        self.assertEqual(hits, [4, 7])
+        self.assertEqual(item.toPlainText(), text)
+        cursor = QTextCursor(item.document())
+        cursor.setPosition(4)
+        cursor.insertText('3')
+        self.assertEqual(item.toPlainText(), '😀甲132乙!?丙…')
+        self.assertEqual(layout.koharu_plan.breaks[-1], 11)
+        item.document().undo()
+        self.assertEqual(layout.koharu_plan.breaks[-1], 10)
+
+    @patch.object(pcfg, 'koharu_font_sizing_flag', True)
+    def test_koharu_clearance_respects_other_source_bounds_and_legacy_rooms(self) -> None:
+        items = [self.item('AB', vertical=True, shape=False) for _ in range(3)]
+        for index, item in enumerate(items):
+            frame = (20, 10, 80, 100) if not index else (index * 300, 10, 150, 300)
+            item.set_bubble_shape(BubbleShape.rectangle(frame), True, QRectF(*frame))
+            item.blk._source_font_size = 28.
+        target = items[0]
+        original = TextFit(target, auto_size=True, use_bubble_frame=True)
+        limit_dialogue_sizes([original], page_items=items)
+        items[-1].blk.lines = [[[0, 76], [100, 76], [100, 105], [0, 105]]]
+        result = fit_text_in_shape(target, auto_size=True, use_bubble_frame=True, page_items=items)
+        self.assertLess(result.font_size, original.fitted)
+        self.assertFalse(result.overflow)
+        items[-1].blk.lines = []
+        for item in items:
+            item.blk._source_font_size = None
+            item.blk.koharu_base_px = 28.
+        result = fit_text_in_shape(target, auto_size=True, use_bubble_frame=True, page_items=items)
+        self.assertFalse(result.overflow)
+        self.assertLess(result.font_size, original.fitted)
+
+    @patch.object(pcfg, 'koharu_font_sizing_flag', True)
+    def test_koharu_shared_rooms_balance_and_reload_without_expanding_again(self) -> None:
+        items = [self.item(text, shape=False) for text in ('Hello world', 'Short')]
+        for index, item in enumerate(items):
+            frame = (index * 150, 0, 150, 300)
+            item.set_bubble_shape(BubbleShape.rectangle(frame), True, QRectF(*frame))
+            item.blk.bubble_group = 'a' * 32
+            item.blk._source_font_size = 24.
+        fits = [TextFit(item, auto_size=True, use_bubble_frame=True) for item in items]
+        limit_dialogue_sizes(fits, page_items=items)
+        for fit in fits:
+            self.assertFalse(fit.apply().overflow)
+        self.assertAlmostEqual(fits[0].fitted, fits[1].fitted, delta=.05)
+        restored = []
+        for item in items:
+            self.assertGreater(item.blk.bubble_shape.frame[2], 150.)
+            block = TextBlock(**json.loads(json.dumps(item.blk, cls=TextBlkEncoder)))
+            loaded = TextBlkItem(block, len(restored))
+            self.addCleanup(loaded.deleteLater)
+            self.assertEqual(loaded.layout.koharu_plan.breaks, item.layout.koharu_plan.breaks)
+            restored.append(loaded)
+        fit_text_in_shape(restored[0], auto_size=True, use_bubble_frame=True, page_items=restored)
+        self.assertEqual(restored[0].blk.bubble_shape, items[0].blk.bubble_shape)
+        self.assertAlmostEqual(restored[0].layout.max_font_size(to_px=True), fits[0].fitted, delta=.05)
+
+    @patch.object(pcfg, 'koharu_font_sizing_flag', True)
+    def test_koharu_page_census_includes_disabled_contours_and_untranslated_sources(self) -> None:
+        wrapped = self.item('Koharu page text')
+        measured = self.item('Measured only')
+        measured.set_bubble_shape(measured.blk.bubble_shape, False, measured.absBoundingRect(qrect=True))
+        free = self.item('Title', shape=False)
+        empty = self.item('', shape=False)
+        items = [wrapped, measured, free, empty]
+        for item, size in zip(items, (24., 26., 40., 42.)):
+            item.blk._source_font_size = size
+        fit = TextFit(wrapped, auto_size=True)
+        with patch.object(koharu_layout, '_measure', wraps=koharu_layout._measure) as measure:
+            limit_dialogue_sizes([fit], page_items=items)
+        census = [call.args for call in measure.call_args_list[:2]]
+        self.assertEqual([args[0] for args in census], [wrapped, measured])
+        self.assertEqual([args[3:5] for args in census], [(40., 1.), (40., 1.)])
+        self.assertIsNone(measured.layout.flow_profile)
+        self.assertIsNotNone(fit.plan)
+
+    @patch.object(pcfg, 'koharu_font_sizing_flag', True)
+    def test_koharu_free_boxes_keep_source_and_breaks_after_html_reload(self) -> None:
+        sheet = QRectF(0, 0, 600, 400)
+        for text, frame in (('Hello world', (200, 20, 180, 55)),
+                            ('Hello world this is my test', (40, 80, 50, 180))):
+            with self.subTest(text=text):
+                item = self.item(text, shape=False)
+                item.setRect(QRectF(*frame))
+                item.blk._source_font_size = 24.
+                result = fit_text_in_shape(item, auto_size=True, sheet=sheet)
+                self.assertFalse(result.overflow)
+                rect = item.absBoundingRect(qrect=True)
+                self.assertTrue(sheet.contains(rect))
+                if frame[2] == 50:
+                    self.assertGreater(rect.width(), frame[2])
+                    self.assertLessEqual(rect.width(), 2.5 * frame[2])
+                    self.assertEqual(item.blk.koharu_source_rect, list(frame))
+                item.blk.rich_text = item.toHtml()
+                restored = TextBlock(**json.loads(json.dumps(item.blk, cls=TextBlkEncoder)))
+                loaded = TextBlkItem(restored, 0)
+                self.addCleanup(loaded.deleteLater)
+                self.assertEqual(loaded.layout.flow_actual_ends, item.layout.koharu_plan.breaks)
+                self.assertFalse(loaded.layout.flow_overflow)
+                repeated = fit_text_in_shape(loaded, auto_size=True, sheet=sheet)
+                self.assertEqual(repeated.font_size, result.font_size)
+                self.assertEqual(loaded.absBoundingRect(qrect=True), rect)
+
+    @patch.object(pcfg, 'koharu_font_sizing_flag', True)
+    def test_koharu_free_box_respects_panel_and_neighbour(self) -> None:
+        sheet = QRectF(0, 0, 600, 400)
+        item = self.item('A long caption outside a balloon', shape=False)
+        item.blk._source_font_size = 24.
+        item.blk.koharu_panel_rect = [80, 0, 120, 300]
+        item.setRect([100, 80, 50, 180])
+        neighbour = self.item('', shape=False)
+        neighbour.setRect([174, 80, 30, 180])
+        fit_text_in_shape(item, auto_size=True, page_items=[item, neighbour], sheet=sheet)
+        rect = item.absBoundingRect(qrect=True)
+        self.assertGreater(rect.width(), 50.)
+        self.assertGreaterEqual(rect.left(), 86.)
+        self.assertLessEqual(rect.right(), 162.)
+        saved = TextBlock(**json.loads(json.dumps(item.blk, cls=TextBlkEncoder)))
+        self.assertEqual(saved.koharu_panel_rect, item.blk.koharu_panel_rect)
+
+    @patch.object(pcfg, 'koharu_font_sizing_flag', True)
+    def test_koharu_sound_effect_in_a_balloon_uses_the_source_box(self) -> None:
+        for saved in (None, [0, 0, 200, 300]):
+            block = TextBlock([80, 80, 140, 140], _bounding_rect=saved, translation='BOOM',
+                              det_model='koharu', label='onomatopoeia', bubble_layout=True,
+                              bubble_shape=BubbleShape.rectangle((0, 0, 200, 300)),
+                              fontformat=FontFormat(font_family='Arial', font_size=24))
+            if saved:
+                block.set_lines_by_xywh([80, 80, 60, 60])
+            item = TextBlkItem(block, 0)
+            self.addCleanup(item.deleteLater)
+            fit_text_in_shape(item, auto_size=True, use_bubble_frame=True)
+            self.assertEqual(item.absBoundingRect(qrect=True), QRectF(80, 80, 60, 60))
+            self.assertEqual(item.layout.koharu_plan.margin, 0.)
+
+    @patch.object(pcfg, 'koharu_font_sizing_flag', True)
+    def test_koharu_sound_effect_yields_to_overlapping_dialogue(self) -> None:
+        sheet = QRectF(0, 0, 600, 400)
+        sound = self.item('!?!', shape=False)
+        sound.blk.label = 'onomatopoeia'
+        sound.blk._source_font_size = 60.
+        sound.setRect([60, 35, 100, 50])
+        alone = TextFit(sound, auto_size=True)
+        limit_dialogue_sizes([alone], sheet=sheet)
+        other = self.item('Hello World', shape=False)
+        other.blk._source_font_size = 24.
+        other.setRect([20, 20, 100, 60])
+        other.blk.set_lines_by_xywh([20, 20, 100, 60])
+        fits = [TextFit(item, auto_size=True) for item in (sound, other)]
+        limit_dialogue_sizes(fits, sheet=sheet)
+        self.assertGreater(fits[0].fitted, 0.)
+        self.assertLess(fits[0].fitted, alone.fitted)
+        self.assertFalse(fits[0].apply().overflow)
+        self.assertFalse(fits[1].apply().overflow)
+
+    @patch.object(pcfg, 'koharu_font_sizing_flag', True)
+    def test_koharu_single_fit_avoids_only_the_visible_unselected_text(self) -> None:
+        neighbour = self.item('WWW', shape=False)
+        frame = (20, 20, 200, 200)
+        neighbour.set_bubble_shape(BubbleShape.rectangle(frame), True, QRectF(*frame))
+        neighbour.blk._source_font_size = 24.
+        sound = self.item('Hi', shape=False)
+        sound.blk.label = 'sfx'
+        sound.blk._source_font_size = 50.
+        sound.setRect([150, 85, 80, 60])
+        sizes = []
+        for font_size in (10., 130.):
+            neighbour.setFontSize(font_size)
+            original = neighbour.toHtml()
+            fit = TextFit(sound, auto_size=True)
+            limit_dialogue_sizes([fit], page_items=[sound, neighbour], sheet=QRectF(0, 0, 600, 400))
+            sizes.append(fit.fitted)
+            self.assertEqual(neighbour.toHtml(), original)
+        self.assertGreater(sizes[1], 0.)
+        self.assertGreater(sizes[0], sizes[1])
+
+    @patch.object(pcfg, 'koharu_font_sizing_flag', True)
+    def test_koharu_unsupported_text_uses_editor_metrics_and_sizing(self) -> None:
+        for text in ('مرحبا بالعالم ' * 7, '東京 ' * 15):
+            with self.subTest(text=text):
+                item = self.item(text)
+                if text.startswith('東京'):
+                    apply_ruby(item.document().find('東京'), 'group', 'とうきょう')
+                result = fit_text_in_shape(item, auto_size=True)
+                self.assertIsNone(item.layout.koharu_plan)
+                self.assertFalse(item.layout.koharu_active)
+                self.assertFalse(result.overflow)
+
+    def test_koharu_invalid_frame_is_discarded_on_read_and_rejected_on_write(self) -> None:
+        for field in ('koharu_source_rect', 'koharu_panel_rect'):
+            for invalid in ([1, 2, 3], [0, 0, -1, 2], [True, 1, 2, 3], [1, 2, 3, float('nan')]):
+                with patch('ballontranslator.utils.textblock.LOGGER.warning') as warning:
+                    block = TextBlock(translation='keep', **{field: invalid})
+                    warning.assert_called()
+                self.assertIsNone(getattr(block, field))
+                self.assertEqual(block.translation, 'keep')
+                setattr(block, field, invalid)
+                with self.assertRaises(ValueError):
+                    block.to_dict()
+
+    def test_koharu_shared_room_expansion_stays_inside_union(self) -> None:
+        left = BubbleShape.rectangle((20, 30, 50, 100))
+        right = BubbleShape.rectangle((70, 30, 50, 100))
+        expanded = expand_shared_bubble_shapes([left, right], 12.0)
+        self.assertEqual(len(expanded), 2)
+        left_x, left_y, left_w, left_h = expanded[0].frame
+        right_x, right_y, right_w, right_h = expanded[1].frame
+        self.assertGreaterEqual(left_x, 19.5)
+        self.assertGreaterEqual(left_y, 29.5)
+        self.assertGreater(left_w, left.frame[2])
+        self.assertGreater(left_h, .98 * left.frame[3])
+        self.assertLessEqual(right_x + right_w, 120.5)
+        self.assertGreaterEqual(right_y, 29.5)
+        self.assertGreater(right_w, right.frame[2])
+        self.assertGreater(right_h, .98 * right.frame[3])
 
     @patch.object(pcfg, 'koharu_font_sizing_flag', True)
     def test_koharu_regrows_tiny_saved_vertical_text_with_ascii_punctuation(self) -> None:
@@ -1857,8 +1896,8 @@ class BubbleLayoutTests(unittest.TestCase):
         original = item.layout.max_font_size(to_px=True)
         item.setRelFontSize(9.0 / original)
         item.layout.reLayoutEverything()
-        fit = TextFit(item, auto_size=True, use_bubble_frame=True,
-                      margin_ratio=1.0, persist_margin=True)
+        fit = TextFit(item, auto_size=True, use_bubble_frame=True)
+        limit_dialogue_sizes([fit])
         # In standard Roman mode '?' and '!' stay upright cells; no missing
         # column or tiny 9 px fallback should survive.
         self.assertIsNotNone(fit.plan)
@@ -1880,10 +1919,9 @@ class BubbleLayoutTests(unittest.TestCase):
                 item = self.item(text, vertical=vertical, shape=False)
                 item.set_bubble_shape(BubbleShape.rectangle(frame), True, QRectF(*frame))
                 configured_reference = item.layout.max_font_size(to_px=True)
-                fit = TextFit(item, auto_size=True, use_bubble_frame=True,
-                              margin_ratio=1.0, persist_margin=True)
-                self.assertIsNotNone(fit.plan)
+                fit = TextFit(item, auto_size=True, use_bubble_frame=True)
                 limit_dialogue_sizes([fit])
+                self.assertIsNotNone(fit.plan)
                 result = fit.apply()
                 self.assertFalse(result.overflow)
                 self.assertIn(item.blk.bubble_margin, (1.0, 0.875, 0.75))
@@ -1894,8 +1932,7 @@ class BubbleLayoutTests(unittest.TestCase):
                 self.assertGreaterEqual(len(plan.slots), 1)
                 self.assertEqual(plan.breaks, sorted(plan.breaks))
                 # Re-running auto layout on the settled size is idempotent.
-                again = TextFit(item, auto_size=True, use_bubble_frame=True,
-                                margin_ratio=1.0, persist_margin=True)
+                again = TextFit(item, auto_size=True, use_bubble_frame=True)
                 limit_dialogue_sizes([again])
                 again.apply()
                 self.assertAlmostEqual(again.fitted, fit.fitted, delta=.01)
@@ -1911,19 +1948,40 @@ class BubbleLayoutTests(unittest.TestCase):
                 self.assertFalse(loaded.layout.flow_overflow)
 
     @patch.object(pcfg, 'koharu_font_sizing_flag', True)
+    @patch.object(pcfg, 'bubble_margin_ratio', 1.)
+    def test_koharu_rounding_preserves_two_columns_on_reload(self) -> None:
+        # At 26.25 px the contour holds 8 + 9 cells. Rounding up to the
+        # nearest hundredth of a point fits only by adding a third column.
+        shape = BubbleShape((0., 0., 165.375, 300.772), (
+            (.5, 0., 1., 0., 0., 0.), (0., .5, 0., .25, 0., .75),
+            (.5, 1., 0., 1., 1., 1.), (1., .5, 1., .75, 1., .25),
+        ))
+        item = self.item('春夏秋冬' * 4 + '春', vertical=True, shape=False)
+        item.set_bubble_shape(shape, True, QRectF(*shape.frame))
+        fit = TextFit(item, auto_size=True, use_bubble_frame=True)
+        limit_dialogue_sizes([fit])
+        result = fit.apply()
+        self.assertFalse(result.overflow)
+        self.assertAlmostEqual(result.font_size, 26.25, delta=.014)
+        self.assertEqual(item.layout.koharu_plan.breaks, [8, 17])
+        restored = TextBlock(**json.loads(json.dumps(item.blk, cls=TextBlkEncoder)))
+        loaded = TextBlkItem(restored, 0)
+        self.addCleanup(loaded.deleteLater)
+        self.assertEqual(loaded.layout.koharu_plan.breaks, [8, 17])
+        self.assertFalse(loaded.layout.flow_overflow)
+
+    @patch.object(pcfg, 'koharu_font_sizing_flag', True)
     def test_koharu_manual_line_breaks_survive_rounded_frame_reload(self) -> None:
         frame = (1084.798, 75.521, 187.453, 395.833)
         item = self.item('腰、腰停不下来\n啊啊啊', vertical=True, shape=False)
         item.set_bubble_shape(BubbleShape.rectangle(frame), True, QRectF(*frame))
-        fit = TextFit(item, auto_size=True, use_bubble_frame=True,
-                      margin_ratio=1.0, persist_margin=True)
+        fit = TextFit(item, auto_size=True, use_bubble_frame=True)
+        limit_dialogue_sizes([fit])
         fit.apply()
         applied = item.layout.koharu_plan
         self.assertIsNotNone(applied)
         self.assertGreaterEqual(len(applied.breaks), 2)
-        # Saving can leave an integer bounding rectangle on the block.  The
-        # active contour remains authoritative in Koharu mode, so reopening
-        # must measure the same rectangle and keep the same paragraphs intact.
+        # This old project stored rounded corners in the rectangle field.
         item.blk._bounding_rect = [1084, 75, 1273, 472]
         restored = TextBlock(**json.loads(json.dumps(item.blk, cls=TextBlkEncoder)))
         loaded = TextBlkItem(restored, 0)
@@ -1941,19 +1999,23 @@ class BubbleLayoutTests(unittest.TestCase):
                    return_value=None), patch(
                        'ballontranslator.ui.text_engine.bubble_layout._maximum_size',
                        side_effect=AssertionError('legacy fitter was called')) as legacy:
-            fit = TextFit(item, auto_size=True, use_bubble_frame=True,
-                          margin_ratio=1.0, persist_margin=True)
+            fit = TextFit(item, auto_size=True, use_bubble_frame=True)
+            limit_dialogue_sizes([fit])
         self.assertTrue(fit.koharu)
         self.assertIsNone(fit.plan)
         self.assertEqual(fit.fitted, 0.)
         self.assertEqual(fit.target, fit.original)
+        before = (item.absBoundingRect(qrect=True), item.blk.bubble_margin, item.toHtml())
+        fit.apply()
+        self.assertEqual((item.absBoundingRect(qrect=True), item.blk.bubble_margin, item.toHtml()), before)
         legacy.assert_not_called()
 
     @patch.object(pcfg, 'koharu_font_sizing_flag', True)
+    @patch.object(pcfg, 'bubble_margin_ratio', 1.)
     def test_adaptive_bubble_margin_persists_and_reloads(self) -> None:
         item = self.item('测试文字', vertical=True)
-        fit = TextFit(item, auto_size=True, use_bubble_frame=True,
-                      margin_ratio=1.0, persist_margin=True)
+        fit = TextFit(item, auto_size=True, use_bubble_frame=True)
+        limit_dialogue_sizes([fit])
         fit.apply()
         self.assertEqual(item.blk.bubble_margin, 1.0)
         self.assertEqual(item.layout.flow_margin, 1.0)
